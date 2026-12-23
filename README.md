@@ -1,21 +1,74 @@
 # SignalFoundry
 
-### Evidence-driven intelligence for discovering software opportunities.
+**Status: Active Development**
 
-SignalFoundry is a research intelligence platform that discovers overlooked software problems by analyzing real-world technical discussions across developer communities.
+### Evidence-driven research tool for surfacing software opportunity hypotheses.
 
-Instead of generating generic startup ideas, it collects actual evidence from GitHub, Hacker News, and Stack Exchange, identifies recurring pain points, correlates related discussions, and produces traceable software opportunity hypotheses with AI-assisted analysis.
+SignalFoundry is a local research tool under active development. It collects real-world technical discussions from GitHub issues, Hacker News, and Stack Exchange, groups recurring problem reports into clusters, and produces **traceable opportunity hypotheses** with optional LLM-assisted analysis.
 
-## Core Features
+The output of the pipeline is a *hypothesis record*, not a verified market opportunity: it documents where a problem recurs in public evidence and links each claim back to source material. It is not a claim that a market exists, that customers will pay, or that any product has achieved product-market fit.
 
-- **Multi-source Research:** Collect technical discussions from GitHub, Hacker News, and Stack Exchange.
-- **Problem Detection:** Identify developer complaints, feature requests, workflow inefficiencies, and missing capabilities.
-- **Evidence Clustering:** Group related technical problems using similarity-based analysis.
-- **Cross-source Correlation:** Investigate whether problems appear across independent developer communities.
-- **LLM-assisted Analysis:** Generate structured opportunity hypotheses using configurable language-model providers.
-- **Competitor Research:** Record evidence-backed competitor findings.
-- **Evidence Traceability:** Link opportunity hypotheses to original discussions and source documents.
-- **Research Dashboard:** Explore research scans, evidence, opportunity clusters, and validation progress.
+## Project Status
+
+SignalFoundry is a work in progress maintained as an actively developed software engineering project, not a released product.
+
+- **Implemented and tested:** the core GitHub research pipeline, external evidence collection (Hacker News, Stack Exchange), deterministic clustering, opportunity generation, and validation bookkeeping. See [Implemented Capabilities](#implemented-capabilities).
+- **Partial or intentionally basic:** the Reddit adapter (disabled stub), embedding-free heuristic clustering, manual-only competitor research, and customer-validation statuses that exist in the data model but are not set by any current code path. See [Features Under Refinement](#features-under-refinement).
+- **No production-readiness, commercial-validation, or product-market-fit claim is made.** The project targets local, single-user development use (SQLite, no authentication, one backend instance per database file).
+
+## Implemented Capabilities
+
+All items below exist in the current codebase:
+
+- **GitHub research pipeline (8 stages, resumable):** repository discovery → repository/README fetch → issue collection (global search + per-repository top issues) → comment collection → deterministic evidence extraction → similarity clustering → optional LLM cluster refinement → deterministic opportunity generation. Each stage checkpoints to the database, so an interrupted scan resumes from the last completed stage.
+- **SQLite-persisted job queue** with a single background worker; jobs are persisted in SQLite; jobs running at shutdown are marked `SERVER_RESTART_INTERRUPTED` and require manual retry, which resumes from the last completed checkpoint; cancellation support.
+- **GitHub REST client** (search, repositories, issues, comments) with token-optional authentication, 401/403 detection, and 429/secondary-rate-limit wait-and-retry.
+- **Deterministic evidence extraction:** heuristic problem-statement extraction plus keyword-based classification into 10 fixed categories, with explicit confidence values (default 0.4, capped at 0.65 for external content).
+- **Similarity clustering:** Jaccard similarity over normalized issue/problem terms (0.25 threshold, 0.15 with a same-classification boost). No embeddings or machine learning.
+- **External evidence collection (on demand, after the main pipeline):** per-cluster searches of Hacker News (public Algolia API, no auth) and Stack Exchange (public API), stored as external documents and evidence records. Triggered via `POST /api/v1/research/{id}/external-research`.
+- **Cross-source correlation:** pairs GitHub and external evidence (word-level Jaccard ≥ 0.4 with matching, non-`other` classification) and records matches with per-match confidence, plus explicit independence checks (different URL / document / author; missing metadata is *not* treated as independence).
+- **Validation bookkeeping:** per-opportunity validation status, monotonic (never downgraded): `discovery_only` → `cross_source_corroborated` (the furthest status the automated pipeline can reach) → `competition_researched` → `customer_validation_pending` → `customer_validated` (the last two require manual work; no code path sets them today).
+- **Manual competitor fact log** per opportunity (record findings with evidence links: `GET/POST /api/v1/opportunities/{id}/competitors`).
+- **Opportunity records:** structured hypothesis fields (problem statement, target users, frequency, workarounds, existing solutions, gap, proposed product, risks, assumptions), five-dimension heuristic scores, evidence-provenance labels (single-project / multi-issue / multi-repository / independently-corroborated), and confidence capped at 0.85.
+- **LLM-assisted cluster refinement** (not full opportunity generation): one OpenAI-compatible call per scan refines cluster titles/descriptions; if the provider is unconfigured or fails, the pipeline falls back to deterministic clusters and records the attempt in `llm_runs`.
+- **Cluster quality evaluation:** `GET /api/v1/research/{id}/cluster-quality` returns heuristic quality flags (single-repository clusters, diverse classifications, insufficient evidence) and a 0–1 score per cluster.
+- **Research dashboard (Next.js):** scan management with live stage progress, evidence browsing, opportunity detail (notes, manual score adjustments, competitor facts, validation display), and settings (credentials + LLM connection test).
+
+## Features Under Refinement
+
+Partial or intentionally basic implementations in the current codebase:
+
+- **Reddit source — disabled stub.** Registered in the source registry, but search is not implemented (the code carries a TODO pending OAuth credentials). `GET /api/v1/sources` reports it as `disabled`.
+- **Hacker News depth — top-level only.** External evidence comes from story search (title, text, points). HN comment threads are not fetched; the adapter returns an empty comment list for a document.
+- **Stack Exchange API key — not wired.** The Go client accepts an API key parameter, but the server registers the adapter without one (no environment variable feeds it), so the unauthenticated 300 requests/day limit applies.
+- **Clustering — heuristic only.** Jaccard similarity over terms; the code records this as a known limitation on every cluster it writes ("may split related issues or merge unrelated ones").
+- **Competitor research — manual log only.** There is no automated competitor analysis; the opportunity's differentiation score is a fixed 5/20 annotated "no competitor research performed".
+- **Customer validation — data model only.** The `customer_validation_pending` / `customer_validated` statuses exist, and the code documents that they are set only via manual/customer research; no code path or UI sets them today.
+
+## Known Limitations
+
+Based on the current implementation:
+
+- **Heuristic-only analysis.** No embeddings or machine learning: clustering is Jaccard-based, classification is keyword-based, and opportunity scoring is deterministic. Results can split related problems or merge unrelated ones.
+- **Confidence is capped and low by design.** Keyword classification confidence defaults to 0.4 (up to 0.65); overall opportunity confidence is capped at 0.85.
+- **Sampled, not exhaustive.** GitHub scans are bounded by configurable limits (max repositories, issues per repo, comments per issue — at most 200 by the two-page comment fetch). External research fetches only page 1 (up to 20 results) of up to 4 generated queries per cluster.
+- **Single-worker queue.** Research jobs execute one at a time; parallel scans are not supported.
+- **Single-node local tool.** SQLite database, no authentication, no multi-user support; one backend instance per database file.
+- **LLM support is OpenAI-compatible only** and is used solely for cluster refinement, not for evidence extraction, classification, or opportunity generation.
+- **Automated validation ceiling.** The pipeline can advance an opportunity to `cross_source_corroborated` at most; anything beyond that (competitor research, customer validation) is manual today.
+
+## Future Development
+
+The following are directions for future work. **None of them exist in the current codebase:**
+
+- **Reddit search** using OAuth credentials (`REDDIT_CLIENT_ID` / `REDDIT_CLIENT_SECRET`).
+- **Embedding-based (semantic) clustering** to replace or supplement Jaccard similarity.
+- **Full Hacker News thread capture** (comment-level evidence instead of top-level stories only).
+- **Stack Exchange API key configuration** to raise the daily quota.
+- **Automated competitor research**, replacing the manual fact log and the fixed differentiation score.
+- **Customer validation workflow** (interviews / discovery processes that populate the defined `customer_validation_*` statuses).
+- **Parallel research jobs** and larger-scale scanning.
+- **Multi-user support, authentication, and production deployment** (today the project is a local, single-user development tool).
 
 ## Architecture
 
@@ -40,7 +93,7 @@ Instead of generating generic startup ideas, it collects actual evidence from Gi
                    |
           Cross-source Correlation
                    |
-          LLM-assisted Analysis
+          Optional LLM Cluster Refinement
                    |
           Opportunity Validation
                    |
@@ -213,7 +266,7 @@ Notes:
 - **No manual setup.** On startup, the backend creates the parent directory and SQLite file at `DATABASE_PATH` (default `./data/signalfoundry.db` relative to the start directory — so running `go run ./cmd/server` from `backend/` creates `backend/data/signalfoundry.db`), and enables WAL mode, `foreign_keys=ON`, and `busy_timeout=5000`.
 - **Migrations are embedded and automatic.** The SQL files `backend/internal/database/migrations/001_initial.sql`, `002_external_sources.sql`, and `003_competitor_facts_enhancements.sql` are compiled into the binary and applied in version order at startup; already-applied versions are tracked in the `migrations` table and skipped. Each migration runs in a transaction, and a failure aborts the boot with a `migration N (name): ...` error.
 - `backend/data/` and `*.db*` files are git-ignored: a fresh checkout has no database, and the first backend run creates it.
-- **Job persistence.** Research jobs are stored in the database, so in-flight research survives a restart. On boot, jobs that were `running` are marked failed with `SERVER_RESTART_INTERRUPTED` (retryable); a retry resumes from the last checkpoint and preserves already-collected data.
+- **Job persistence.** Research jobs are persisted in SQLite. Jobs that were running when the backend shut down are marked failed with `SERVER_RESTART_INTERRUPTED`; the collected data and stage checkpoints are preserved. Interrupted jobs do **not** resume automatically at startup — they can be manually retried, and a retry resumes from the last completed checkpoint.
 - Run **one** backend instance per database file.
 
 ## Running Tests and Checks
@@ -260,14 +313,11 @@ SignalFoundry is designed around evidence traceability and transparent analysis.
 
 - Original source material is preserved.
 - AI-generated hypotheses are distinguished from observed facts.
-- Similarity matches are not automatically treated as independent corroboration.
-- Technical opportunity signals are kept separate from market validation.
-- Developer discussions alone do not establish willingness to pay or product-market fit.
-
-## Project Status
-
-Active development. The platform currently implements GitHub research, external source adapters, evidence extraction, problem clustering, cross-source correlation, opportunity generation, and validation workflows.
+- Similarity matches are not automatically treated as independent corroboration; independence is verified from available metadata, and missing metadata is never counted as independence.
+- **Opportunity records are hypotheses, not verified market opportunities.** They describe where a problem recurs in public evidence; every record carries its evidence provenance and explicit risk/assumption fields.
+- **External discussion evidence does not establish customer demand or willingness to pay.** Hacker News and Stack Exchange corroboration shows that a technical problem recurs across communities; it is not market validation and does not imply product-market fit.
+- Technical opportunity signals are kept separate from market validation: the automated pipeline can advance an opportunity only to `cross_source_corroborated`; competitor research and customer validation are manual.
 
 ## License
 
-License to be determined.
+No license has been assigned yet. All rights are reserved by default.
