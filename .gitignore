@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+.next/
+dist/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Go build artifacts
+*.exe
+*.out
+*.test
+
+# Local databases and research data
+*.db
+*.db-shm
+*.db-wal
+backend/data/
+
+# Logs
+*.log
+
+# OS and editor files
+.DS_Store
+.vscode/
