@@ -464,8 +464,10 @@ func TestOneQualifyingMatch_AlongsideWeak(t *testing.T) {
 	ghEvID := insertGitHubEvidence(t, db, 1, "github.com/repo/issue/1", "bug_report")
 
 	doc1, doc2 := int64(100), int64(200)
-	extEv1 := insertExternalEvidence(t, db, 1, "external.test/article1", "author_a", "hackernews", &doc1, "bug_report")
-	extEv2 := insertExternalEvidence(t, db, 1, "external.test/article2", "author_b", "stackexchange", &doc2, "bug_report")
+	// Distinct content per item: near-duplicate contents would no longer
+	// count as independent (Step 1.1 duplicate-content rule).
+	extEv1 := insertExternalEvidenceWithContent(t, db, 1, "external.test/article1", "author_a", "hackernews", &doc1, "bug_report", "hacker news discussion about token refresh failures under load")
+	extEv2 := insertExternalEvidenceWithContent(t, db, 1, "external.test/article2", "author_b", "stackexchange", &doc2, "bug_report", "stack exchange thread on cron scheduler deadlocks at midnight")
 
 	// One qualifying match (0.8) for the first external evidence item.
 	// Also add a qualifying match for the second so hasValidCorroboration

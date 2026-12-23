@@ -26,6 +26,10 @@ type extEvidence struct {
 	author         string
 	sourceProvider string
 	documentID     sql.NullInt64
+	// content is the raw evidence text used for near-duplicate detection
+	// (isDuplicateContent). It may be empty; empty content never proves
+	// duplication on its own.
+	content string
 }
 
 // ExternalRunner executes external source research for a scan.
@@ -159,7 +163,7 @@ func (r *ExternalRunner) loadClustersWithEvidence(scanID int64) ([]clusterWithEv
 		}
 		var raw struct {
 			EvidenceIDs    []int64 `json:"evidence_ids"`
-			Classification string   `json:"classification"`
+			Classification string  `json:"classification"`
 		}
 		_ = json.Unmarshal([]byte(rawJSON), &raw)
 		cl.EvidenceIDs = raw.EvidenceIDs
@@ -213,6 +217,7 @@ func (r *ExternalRunner) buildSearchQueries(cl clusterWithEvidence) []string {
 	}
 	return queries
 }
+
 // storeExternalResults saves search results as external_documents + evidence.
 func (r *ExternalRunner) storeExternalResults(ctx context.Context, scanID, clusterID int64, provider source.Provider, items []source.SearchResult) (int, error) {
 	stored := 0
@@ -273,15 +278,15 @@ func classifyExternalContent(title, content, clusterClass string) (string, float
 		return clusterClass, 0.7
 	}
 	keywordScores := map[string]map[string]int{
-		"bug_report":      {"error": 3, "fail": 3, "crash": 3, "bug": 2, "broken": 2},
-		"feature_request": {"feature": 3, "enhance": 3, "add": 2, "support": 2, "missing": 2},
-		"performance_problem": {"slow": 3, "performance": 3, "latency": 3, "throughput": 2},
-		"reliability_problem": {"flaky": 3, "unstable": 3, "deadlock": 3, "timeout": 2},
-		"integration_limitation": {"integrat": 3, "api": 2, "webhook": 2, "connector": 2},
-		"operational_complexity": {"deploy": 3, "docker": 3, "kubernetes": 3, "pipeline": 2},
+		"bug_report":                   {"error": 3, "fail": 3, "crash": 3, "bug": 2, "broken": 2},
+		"feature_request":              {"feature": 3, "enhance": 3, "add": 2, "support": 2, "missing": 2},
+		"performance_problem":          {"slow": 3, "performance": 3, "latency": 3, "throughput": 2},
+		"reliability_problem":          {"flaky": 3, "unstable": 3, "deadlock": 3, "timeout": 2},
+		"integration_limitation":       {"integrat": 3, "api": 2, "webhook": 2, "connector": 2},
+		"operational_complexity":       {"deploy": 3, "docker": 3, "kubernetes": 3, "pipeline": 2},
 		"developer_experience_problem": {"devex": 3, "ux": 3, "setup": 2, "install": 2},
-		"documentation_problem": {"document": 3, "docs": 3, "readme": 2, "example": 2},
-		"security_concern": {"security": 3, "vulnerab": 3, "exploit": 3, "cve": 3},
+		"documentation_problem":        {"document": 3, "docs": 3, "readme": 2, "example": 2},
+		"security_concern":             {"security": 3, "vulnerab": 3, "exploit": 3, "cve": 3},
 	}
 	bestClass := "other"
 	bestScore := 0
@@ -342,7 +347,11 @@ func (r *ExternalRunner) correlateCrossSource(ctx context.Context, scanID int64)
 			Class   string
 		}
 		for ghRows.Next() {
-			var e struct{ ID int64; Problem string; Class string }
+			var e struct {
+				ID      int64
+				Problem string
+				Class   string
+			}
 			_ = ghRows.Scan(&e.ID, &e.Problem, &e.Class)
 			ghEvidences = append(ghEvidences, e)
 		}
@@ -365,7 +374,12 @@ func (r *ExternalRunner) correlateCrossSource(ctx context.Context, scanID int64)
 			Provider string
 		}
 		for extRows.Next() {
-			var e struct{ ID int64; Problem string; Class string; Provider string }
+			var e struct {
+				ID       int64
+				Problem  string
+				Class    string
+				Provider string
+			}
 			_ = extRows.Scan(&e.ID, &e.Problem, &e.Class, &e.Provider)
 			extEvidences = append(extEvidences, e)
 		}
@@ -474,14 +488,16 @@ func (r *ExternalRunner) hasValidCorroboration(ctx context.Context, opportunityI
 	// If metadata is insufficient to establish independence, we do NOT assume independence.
 	// The opportunity stays at discovery_only.
 
-	// First, get all qualifying external evidence with their metadata.
+	// First, get all qualifying external evidence with their metadata,
+	// including content for near-duplicate detection.
 	rows, err := r.db.Query(`
 		SELECT DISTINCT
 			ext.id,
 			ext.source_url,
 			ext.author,
 			ext.source_provider,
-			ext.document_id
+			ext.document_id,
+			ext.content
 		FROM cross_source_matches csm
 		JOIN evidence ext ON ext.id = csm.external_ev_id
 		WHERE csm.cluster_id = ?
@@ -496,7 +512,7 @@ func (r *ExternalRunner) hasValidCorroboration(ctx context.Context, opportunityI
 	var evidences []extEvidence
 	for rows.Next() {
 		var e extEvidence
-		if err := rows.Scan(&e.id, &e.sourceURL, &e.author, &e.sourceProvider, &e.documentID); err != nil {
+		if err := rows.Scan(&e.id, &e.sourceURL, &e.author, &e.sourceProvider, &e.documentID, &e.content); err != nil {
 			return false
 		}
 		evidences = append(evidences, e)
@@ -564,37 +580,114 @@ func (r *ExternalRunner) hasValidCorroboration(ctx context.Context, opportunityI
 	return hasIndependentPair
 }
 
-// areIndependent checks if two external evidence items are genuinely independent.
-// Returns true only if independence can be positively established from available metadata.
-// Missing metadata does NOT prove independence.
+// duplicateContentJaccardThreshold is the word-level Jaccard similarity at or
+// above which two evidence contents are treated as near-duplicates of the
+// same underlying discussion. This threshold only ever REJECTS independence;
+// it never grants it.
+const duplicateContentJaccardThreshold = 0.70
+
+// isDuplicateContent reports whether two evidence contents are near-duplicates,
+// i.e. likely refer to the same underlying discussion or duplicated content
+// (for example the same discussion cross-posted under different URLs or
+// providers).
+//
+// This is heuristic near-duplicate detection, NOT complete discussion-level
+// deduplication: heavily paraphrased or superficially reworded duplicates are
+// not caught, and the check operates on the stored content, which is capped
+// in length and may be empty.
+//
+// If either content is empty or has no significant tokens, no duplication
+// judgment is possible and false is returned: missing content is never treated
+// as duplication, and never as independence.
+func isDuplicateContent(a, b string) bool {
+	setA := tokenizeForJaccard(a)
+	setB := tokenizeForJaccard(b)
+	if len(setA) == 0 || len(setB) == 0 {
+		return false
+	}
+	return jaccardSimilarity(a, b) >= duplicateContentJaccardThreshold
+}
+
+// areIndependent checks if two external evidence items are genuinely
+// independent.
+//
+// Hard requirement: two non-empty, different source URLs, compared after
+// trimming surrounding whitespace only (no case folding or other
+// canonicalization). An empty or whitespace-only URL carries no identity,
+// and two URLs that are identical apart from surrounding whitespace are the
+// same URL.
+//
+// Independence is established only by PRESENT metadata:
+//   - different verified source providers, when BOTH provider values are
+//     non-empty after normalization;
+//   - distinct authors (both present, after whitespace normalization); or
+//   - distinct source documents (document_id).
+//
+// Missing metadata never proves independence: absent author, document, or
+// provider fields are simply ignored. Distinct content only avoids the
+// duplicate-content rejection below; it does not by itself prove
+// independence.
+//
+// A pair that refers to the same underlying discussion or duplicated
+// content is NOT independent even when its URLs, document_ids, authors, or
+// providers differ (detected via isDuplicateContent, a heuristic
+// near-duplicate check).
 func (r *ExternalRunner) areIndependent(a, b extEvidence) bool {
-	// 1. Different source URLs is a hard requirement (same URL = same document)
-	if a.sourceURL == b.sourceURL {
+	// 1. Two non-empty, different source URLs are a hard requirement.
+	// URLs are normalized by trimming surrounding whitespace only, before
+	// the empty check and the equality check.
+	urlA := strings.TrimSpace(a.sourceURL)
+	urlB := strings.TrimSpace(b.sourceURL)
+	if urlA == "" || urlB == "" {
+		return false
+	}
+	if urlA == urlB {
 		return false
 	}
 
-	// 2. Same document_id = same source document (e.g., same Hacker News thread, same Reddit post)
+	// 2. Same document_id = same source document / discussion thread
+	// (e.g., same Hacker News thread, same Reddit post). Different comments
+	// from the same discussion share a document_id and never count as
+	// independent sources.
 	if a.documentID.Valid && b.documentID.Valid && a.documentID.Int64 == b.documentID.Int64 {
 		return false
 	}
 
-	// 3. Author check: if both have authors, they must be different.
-	// If either author is missing/empty, we cannot confirm independence via author.
-	// Missing author does NOT count as evidence of independence.
-	hasAuthorA := strings.TrimSpace(a.author) != ""
-	hasAuthorB := strings.TrimSpace(b.author) != ""
-	if hasAuthorA && hasAuthorB && a.author == b.author {
+	// 3. Author check (normalized): authors are compared after trimming
+	// surrounding whitespace, so the same author with different surrounding
+	// whitespace is still the same author. If both have authors, they must
+	// differ. If either author is missing/empty, we cannot confirm
+	// independence via author; missing author does NOT count as evidence of
+	// independence.
+	authorA := strings.TrimSpace(a.author)
+	authorB := strings.TrimSpace(b.author)
+	if authorA != "" && authorB != "" && authorA == authorB {
 		return false
 	}
 
-	// 4. Different source providers is a positive independence signal
-	if a.sourceProvider != b.sourceProvider {
+	// 4. Near-duplicate content: items that refer to the same underlying
+	// discussion or duplicated content are not independent even when they
+	// have different URLs, document_ids, authors, or providers (e.g., a
+	// cross-posted question on two platforms). Heuristic only — see
+	// isDuplicateContent.
+	if isDuplicateContent(a.content, b.content) {
+		return false
+	}
+
+	// 5. Different verified source providers is a positive independence
+	// signal, but only when BOTH provider values are present (non-empty
+	// after trimming whitespace) and differ. Missing or empty provider
+	// metadata never establishes independence on its own.
+	providerA := strings.TrimSpace(a.sourceProvider)
+	providerB := strings.TrimSpace(b.sourceProvider)
+	if providerA != "" && providerB != "" && providerA != providerB {
 		return true
 	}
 
-	// If same provider, we need either different authors (both present) or different document_ids
-	// to consider them independent.
-	if hasAuthorA && hasAuthorB && a.author != b.author {
+	// 6. Otherwise (same provider, or a missing/empty provider value),
+	// independence must be positively established by distinct authors
+	// (both present, normalized) or distinct document_ids.
+	if authorA != "" && authorB != "" && authorA != authorB {
 		return true
 	}
 	if a.documentID.Valid && b.documentID.Valid && a.documentID.Int64 != b.documentID.Int64 {
@@ -682,12 +775,12 @@ func isStatusUpgrade(current, next string) bool {
 
 // updateValidationStatuses refreshes the opportunity_validation table.
 // Implements strict validation status semantics:
-// - discovery_only: GitHub evidence exists, but external corroboration has not been established.
-// - cross_source_corroborated: At least one relevant external source independently supports the same
-//   underlying problem, with sufficient evidence (relevance + independence requirements).
-// - competition_researched: Competitor research has actually been performed and findings recorded
-//   (including explicit no-relevant-competitor finding).
-// - customer_validation_pending / customer_validated: Only set via manual/customer research, never by automated research.
+//   - discovery_only: GitHub evidence exists, but external corroboration has not been established.
+//   - cross_source_corroborated: At least one relevant external source independently supports the same
+//     underlying problem, with sufficient evidence (relevance + independence requirements).
+//   - competition_researched: Competitor research has actually been performed and findings recorded
+//     (including explicit no-relevant-competitor finding).
+//   - customer_validation_pending / customer_validated: Only set via manual/customer research, never by automated research.
 //
 // Status updates are monotonic (never downgrade). Failed/partial research never advances status.
 // Zero relevant external evidence leaves status at discovery_only.
